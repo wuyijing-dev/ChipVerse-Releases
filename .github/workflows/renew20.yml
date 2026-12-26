@@ -1,0 +1,106 @@
+name: Verify and renew Windows 2.0.20 Stable
+on:
+  schedule:
+    - cron: '37 */6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: stable-windows-2-0-20
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check pinned manifests and published assets
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          """Only this standalone Windows channel sync logic is embedded in the public workflow."""
+          import base64
+          import datetime
+          import hashlib
+          import json
+          import os
+          import time
+          import urllib.request
+
+          REPO = 'https://api.github.com/repos/wuyijing-dev/ChipVerse-Releases'
+          TARGET = REPO + '/contents/channels/stable/windows-x64.json'
+          STAGE = 'https://api.chipverse.cn/updates/windows-x64.json'
+          DAY = 86400
+
+
+          def require(ok, reason):
+              if not ok:
+                  raise ValueError(reason)
+
+
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+
+
+          def stamp(value):
+              return datetime.datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
+
+
+          def get(url, limit=1048576):
+              with urllib.request.urlopen(url, timeout=30) as response:
+                  data = response.read(limit + 1)
+                  require(response.url == url and len(data) <= limit, 'invalid download')
+                  return data
+
+
+          def check(plan, data, now):
+              pos = [item['sha256'] for item in plan].index(digest(data))
+              entry = plan[pos]
+              doc = json.loads(base64.b64decode(json.loads(data)['document']))
+              require(all(doc[k] == entry[k] for k in ('revision', 'issuedAt', 'expiresAt')), 'bad plan')
+              require(stamp(doc['issuedAt']) <= now < stamp(doc['expiresAt']), 'outside validity')
+              return pos, doc
+
+
+          def due(plan, pos, now, days):
+              return (pos + 1 < len(plan) and stamp(plan[pos + 1]['issuedAt']) <= now
+                      and 0 < stamp(plan[pos]['expiresAt']) - now <= days * DAY)
+
+
+          def current(plan, now):
+              remote = json.loads(get(TARGET + '?ref=main'))
+              data = base64.b64decode(remote['content'])
+              pos, doc = check(plan, data, now)
+              release = json.loads(get(REPO + '/releases/tags/v2.0.20'))
+              files = release['assets']
+              require(doc['version'] == '2.0.20' and release['tag_name'] == 'v2.0.20'
+                      and not release['draft'] and not release['prerelease']
+                      and len(files) == len(doc['artifacts']) == 2, 'unexpected release')
+              for item in doc['artifacts']:
+                  require(any(f['state'] == 'uploaded' and f['size'] == item['size']
+                              and f['name'] == item['url'].split('/')[-1]
+                              and f['digest'] == 'sha256:' + item['sha256'] for f in files), 'asset mismatch')
+              return pos, remote['sha'], data
+
+
+          def sync_windows(plan):
+              now = time.time()
+              pos, sha, _ = current(plan, now)
+              data = get(STAGE)
+              candidate, _ = check(plan, data, now)
+              if candidate == pos:
+                  if due(plan, pos, now, 7):
+                      require(now - stamp(plan[pos+1]['issuedAt']) < DAY, 'VPS staging overdue')
+                  print('Verified revision', plan[pos]['revision'])
+                  return
+              require(candidate == pos + 1 and due(plan, pos, time.time(), 7), 'not next or not due')
+              payload = dict(sha=sha, branch='main', message='Renew Windows 2.0.20 Stable metadata',
+                             content=base64.b64encode(data).decode())
+              request = urllib.request.Request(TARGET, data=json.dumps(payload).encode(), method='PUT',
+                  headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Content-Type': 'application/json'})
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  require(response.status == 200, 'update failed')
+              require(current(plan, time.time())[2] == data, 'readback mismatch')
+              print('Published revision', plan[candidate]['revision'])
+
+
+          sync_windows([{'revision': 2, 'issuedAt': '2026-12-26T03:14:42.782Z', 'expiresAt': '2027-01-25T03:14:42.782Z', 'sha256': '9523dfe57cca629b7d022943a9dbceed7141a71fb1b147bcb0596f4f94eb02f1'}, {'revision': 3, 'issuedAt': '2027-01-18T03:14:42.782Z', 'expiresAt': '2027-02-17T03:14:42.782Z', 'sha256': '62e722a415a3265439f058687794cfce11f1053a9b3b8e89db01ececc85bcb2c'}, {'revision': 4, 'issuedAt': '2027-02-10T03:14:42.782Z', 'expiresAt': '2027-03-12T03:14:42.782Z', 'sha256': '9242ff779a9905f5deb80f1e4fe9bb899ea8a14e67ad2eed030c596cb026ed0a'}, {'revision': 5, 'issuedAt': '2027-03-05T03:14:42.782Z', 'expiresAt': '2027-04-04T03:14:42.782Z', 'sha256': '1d562fe3a9cdfa8e2741fafc45c30ca7e95a5ada7522d3bf88192bd374f2f33f'}, {'revision': 6, 'issuedAt': '2027-03-28T03:14:42.782Z', 'expiresAt': '2027-04-27T03:14:42.782Z', 'sha256': '3af497be7eea80b33f9c080fbf6c28cc7a75299df15a420dae59abd89ec598c2'}])
